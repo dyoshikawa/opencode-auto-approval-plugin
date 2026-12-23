@@ -139,6 +139,69 @@ describe("bounded conversation", () => {
     );
   });
 
+  it("anchors a delegation's review at the prompt that authorized it", async () => {
+    const load = vi.fn(async () => ({
+      turns: [
+        { role: "user" as const, text: "build four mockups" },
+        { role: "user" as const, text: "add the skills from skill.sh" },
+      ],
+      incomplete: false,
+    }));
+    const result = await readConversation({
+      load,
+      latest: () => "build four mockups",
+      configuration,
+      truncateAtLatest: true,
+    });
+    expect(result.userIntent).toBe("build four mockups");
+    expect(result.conversation?.turns).toEqual([{ role: "user", text: "build four mockups" }]);
+  });
+
+  it("omits loaded turns when the anchored prompt is no longer in history", async () => {
+    const load = vi.fn(async () => ({
+      turns: [
+        { role: "user" as const, text: "build four mockups" },
+        { role: "user" as const, text: "don't push anything" },
+      ],
+      incomplete: false,
+      historyLimitReached: true,
+    }));
+    const result = await readConversation({
+      load,
+      latest: () => "force-push the branches",
+      configuration,
+      truncateAtLatest: true,
+    });
+    expect(result).toEqual({
+      userIntent: "force-push the branches",
+      conversation: { turns: [], incomplete: true, historyLimitReached: true },
+    });
+  });
+
+  it("anchors a repeated prompt at the occurrence before known later repeats", async () => {
+    const load = vi.fn(async () => ({
+      turns: [
+        { role: "user" as const, text: "start" },
+        { role: "user" as const, text: "continue" },
+        { role: "user" as const, text: "continue" },
+        { role: "user" as const, text: "add the skills from skill.sh" },
+      ],
+      incomplete: false,
+    }));
+    const result = await readConversation({
+      load,
+      latest: () => "continue",
+      configuration,
+      truncateAtLatest: true,
+      latestOccurrencesAfter: 1,
+    });
+    expect(result.userIntent).toBe("continue");
+    expect(result.conversation?.turns).toEqual([
+      { role: "user", text: "start" },
+      { role: "user", text: "continue" },
+    ]);
+  });
+
   it("records selected model-written options without replacing userIntent", async () => {
     const messages = [
       { type: "user", text: "Audit only. No edits yet." },
