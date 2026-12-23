@@ -344,6 +344,86 @@ describe("V1 plugin (opencode 1.x)", () => {
     );
   });
 
+  it("passes a subagent's spawn prompt and a later root revocation without loading history", async () => {
+    const { context, get, messages } = createContext();
+    get.mockImplementation(async (input: { path: { id: string } }) =>
+      input.path.id === "child-session"
+        ? { data: { id: "child-session", parentID: "session-1" } }
+        : { data: { id: input.path.id } },
+    );
+    const { plugin, review } = createPlugin({ verdict: "allow" });
+    const hooks = await plugin(context as never, { conversation: { enabled: false } });
+    await hooks["chat.message"]?.({ sessionID: "session-1" } as never, {
+      message: {} as never,
+      parts: [{ type: "text", text: "clean up the release branches" }] as never,
+    });
+    await hooks["chat.message"]?.({ sessionID: "child-session" } as never, {
+      message: {} as never,
+      parts: [{ type: "text", text: "job brief" }] as never,
+    });
+    await hooks["chat.message"]?.({ sessionID: "session-1" } as never, {
+      message: {} as never,
+      parts: [{ type: "text", text: "stop, don't push or delete anything else" }] as never,
+    });
+
+    await hooks.event?.({
+      event: {
+        type: "permission.updated",
+        properties: { id: "p", sessionID: "child-session", type: "bash" },
+      },
+    } as never);
+
+    expect(messages).not.toHaveBeenCalled();
+    expect(review).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionID: "child-session",
+        userIntent: "clean up the release branches",
+        laterUserPrompts: ["stop, don't push or delete anything else"],
+      }),
+    );
+  });
+
+  it("rebinds a resumed subagent to the root prompt current at its new prompt", async () => {
+    const { context, get } = createContext();
+    get.mockImplementation(async (input: { path: { id: string } }) =>
+      input.path.id === "child-session"
+        ? { data: { id: "child-session", parentID: "session-1" } }
+        : { data: { id: input.path.id } },
+    );
+    const { plugin, review } = createPlugin({ verdict: "allow" });
+    const hooks = await plugin(context as never, { conversation: { enabled: false } });
+    await hooks["chat.message"]?.({ sessionID: "session-1" } as never, {
+      message: {} as never,
+      parts: [{ type: "text", text: "build four mockups" }] as never,
+    });
+    await hooks["chat.message"]?.({ sessionID: "child-session" } as never, {
+      message: {} as never,
+      parts: [{ type: "text", text: "job brief" }] as never,
+    });
+    await hooks["chat.message"]?.({ sessionID: "session-1" } as never, {
+      message: {} as never,
+      parts: [{ type: "text", text: "read only from here on" }] as never,
+    });
+    await hooks["chat.message"]?.({ sessionID: "child-session" } as never, {
+      message: {} as never,
+      parts: [{ type: "text", text: "follow-up brief" }] as never,
+    });
+
+    await hooks.event?.({
+      event: {
+        type: "permission.updated",
+        properties: { id: "p", sessionID: "child-session", type: "bash" },
+      },
+    } as never);
+
+    expect(review).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionID: "child-session",
+        userIntent: "read only from here on",
+      }),
+    );
+  });
+
   it("does not answer a subagent's permission when the person prompts the root session during review", async () => {
     const { context, get, reply } = createContext();
     get.mockImplementation(async (input: { path: { id: string } }) =>

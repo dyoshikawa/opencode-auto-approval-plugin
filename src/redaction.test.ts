@@ -156,6 +156,7 @@ describe("RedactingReviewer", () => {
       action: "bash",
       resource: input,
       userIntent: "deploy with PASSWORD=Pw1Pw2Pw3Pw4Pw5Pw6",
+      laterUserPrompts: ["stop and revoke TOKEN=abcdefghijklmnop42"],
       conversation: {
         turns: [{ role: "user", text: "use ghp_" + "x".repeat(36) }],
         incomplete: false,
@@ -170,6 +171,7 @@ describe("RedactingReviewer", () => {
     expect(inner.requests[0]).toMatchObject({
       resource: { command: "API_KEY=[REDACTED] ./deploy.sh", env: ["TOKEN=[REDACTED]"], count: 2 },
       userIntent: "deploy with PASSWORD=[REDACTED]",
+      laterUserPrompts: ["stop and revoke TOKEN=[REDACTED]"],
       conversation: { turns: [{ role: "user", text: "use [REDACTED_TOKEN]" }] },
     });
     expect(reviewer.isReviewerSession({ sessionID: "s" })).toBe(true);

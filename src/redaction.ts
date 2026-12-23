@@ -174,6 +174,9 @@ export class RedactingReviewer implements Reviewer {
       ...input,
       resource: redactedCopy({ value: input.resource, redact: this.#redact }),
       ...(input.userIntent === undefined ? {} : { userIntent: this.#redact(input.userIntent) }),
+      ...(input.laterUserPrompts === undefined
+        ? {}
+        : { laterUserPrompts: input.laterUserPrompts.map(this.#redact) }),
       ...(input.conversation === undefined
         ? {}
         : {

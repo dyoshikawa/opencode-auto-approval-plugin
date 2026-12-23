@@ -286,6 +286,8 @@ export async function readConversation(input: {
    * after it belong to a later request and are not context for this operation.
    */
   truncateAtLatest?: boolean;
+  /** Identical `latest` turns known to follow the anchored one. */
+  latestOccurrencesAfter?: number;
 }): Promise<{ userIntent?: string; conversation?: ConversationContext }> {
   // Disabled, the reviewer sees the captured prompt only, as before the option existed.
   if (!input.configuration.enabled) {
@@ -305,26 +307,28 @@ export async function readConversation(input: {
   const latest = input.latest();
   // Compare only with the last ordinary user turn. Repeated "stop" and
   // "continue" are distinct new prompts when intervening turns exist.
-  const lastOrdinaryIndex = conversation.turns.findLastIndex(
-    (turn) => turn.role === "user" && turn.source !== "question-answer",
-  );
+  const lastOrdinaryIndex = conversation.turns.findLastIndex(isOrdinaryUserTurn);
   const latestInHistory =
     latest !== undefined && conversation.turns[lastOrdinaryIndex]?.text === latest;
-  // The anchor is the last ordinary turn carrying the reviewed prompt, taken
-  // before a missing prompt is appended at the end.
-  const anchor =
-    input.truncateAtLatest === true && latest !== undefined
-      ? conversation.turns.findLastIndex(
-          (turn) =>
-            turn.role === "user" && turn.source !== "question-answer" && turn.text === latest,
-        )
-      : -1;
+  if (input.truncateAtLatest === true && latest !== undefined) {
+    const anchor = findAnchorIndex(conversation.turns, latest, input.latestOccurrencesAfter ?? 0);
+    if (anchor >= 0) {
+      conversation.turns = conversation.turns.slice(0, anchor + 1);
+    } else {
+      // The anchored prompt is missing (a page boundary or compaction), so the
+      // loaded turns cannot be ordered relative to it. Omit them rather than
+      // append an old prompt after later turns, which would reverse authorization.
+      conversation = { ...conversation, turns: [], incomplete: true };
+    }
+    const userIntent = latest;
+    const bounded = boundedConversation(conversation.turns);
+    bounded.incomplete ||= conversation.incomplete;
+    if (conversation.historyLimitReached) bounded.historyLimitReached = true;
+    return { userIntent, conversation: bounded };
+  }
   if (latest !== undefined && !latestInHistory) {
     conversation.turns.push({ role: "user", text: latest });
   }
-  // A review anchored to an earlier prompt stops there: later turns belong to
-  // a different request and are not context for this operation.
-  if (anchor >= 0) conversation.turns = conversation.turns.slice(0, anchor + 1);
   // userIntent is always the latest ordinary human prompt, never a question
   // created by the model or the model-authored labels the user selected.
   const userIntent =
@@ -335,4 +339,29 @@ export async function readConversation(input: {
   bounded.incomplete ||= conversation.incomplete;
   if (conversation.historyLimitReached) bounded.historyLimitReached = true;
   return { userIntent, conversation: bounded };
+}
+
+function isOrdinaryUserTurn(turn: ConversationTurn | undefined): boolean {
+  return turn !== undefined && turn.role === "user" && turn.source !== "question-answer";
+}
+
+/** The index of the anchored turn, skipping known later turns with the same text. */
+function findAnchorIndex(
+  turns: ConversationTurn[],
+  latest: string,
+  occurrencesAfter: number,
+): number {
+  let remaining = Math.max(0, occurrencesAfter);
+  for (let index = turns.length - 1; index >= 0; index--) {
+    const turn = turns[index];
+    if (turn?.role !== "user" || turn.source === "question-answer" || turn.text !== latest) {
+      continue;
+    }
+    if (remaining > 0) {
+      remaining -= 1;
+      continue;
+    }
+    return index;
+  }
+  return -1;
 }

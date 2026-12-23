@@ -86,8 +86,10 @@ type ReviewIntent<Context> = {
   /** True once the person prompted the intent's session after the review began. */
   changed(): boolean;
   /** The intent's session and conversation, or none when the intent is unknown. */
-  context(): Promise<Context | UnknownRootContext>;
+  context(): Promise<Context | LaterUserPrompts | UnknownRootContext>;
 };
+
+type LaterUserPrompts = { laterUserPrompts?: string[] };
 
 type UnknownRootContext = { conversation?: { turns: never[]; incomplete: true } };
 
@@ -97,14 +99,14 @@ export type ConversationContextRequest = {
   latest?: string;
   /** Drop turns after `latest`, so a later prompt cannot read as its context. */
   truncateAtLatest?: boolean;
+  /** Identical `latest` turns known to follow the anchored one. */
+  latestOccurrencesAfter?: number;
 };
 
-/**
- * The prompt that authorized a delegation. A `task`-tool subagent acts under
- * the prompt that spawned it, so every review in its branch uses that prompt
- * even after the person has moved on in the root session.
- */
-type DelegationIntent = { text: string };
+type PromptEntry = { sequence: number; text: string };
+
+/** The authorized root prompt for a delegated branch. */
+type Delegation = { root: string; prompt: PromptEntry };
 
 /** How many prompts per session are kept for binding a branch's delegation. */
 const PROMPT_HISTORY_LIMIT = 32;
@@ -113,9 +115,12 @@ const PROMPT_HISTORY_LIMIT = 32;
  * Track prompts and hand each review the intent that authorizes it.
  *
  * A root session's review uses its latest prompt. A subagent's review uses the
- * root prompt that was current when its branch started: every descendant of
- * that branch reuses the same binding, so a later unrelated prompt in the root
- * neither authorizes nor invalidates the delegated work.
+ * root prompt that started its branch, plus any root prompts written since
+ * then as later messages: an unrelated prompt in the root neither authorizes
+ * nor invalidates the delegated work, while a revocation or narrower request
+ * still reaches the reviewer. A follow-up prompt in a subagent rebinds it to
+ * the root prompt current at that point; descendants inherit the nearest
+ * branch session's binding.
  *
  * Every prompt gets a sequence number. A review records the current number
  * synchronously when it begins, so a prompt in the intent's root session or in
@@ -133,10 +138,9 @@ export function createIntentTracker<Context>(input: {
 } {
   let sequence = 0;
   const latestPrompt = new Map<string, number>();
-  const prompts = new Map<string, Array<{ sequence: number; text: string }>>();
-  const firstPrompt = new Map<string, number>();
-  const delegations = new Map<string, DelegationIntent>();
-  const pending = new Map<string, Promise<DelegationIntent | undefined>>();
+  const prompts = new Map<string, Array<PromptEntry>>();
+  const chains = new Map<string, string[]>();
+  const pendingChains = new Map<string, Promise<string[]>>();
 
   const prompted = (sessionID: string, text: string) => {
     sequence += 1;
@@ -145,71 +149,88 @@ export function createIntentTracker<Context>(input: {
     history.push({ sequence, text });
     if (history.length > PROMPT_HISTORY_LIMIT) history.shift();
     prompts.set(sessionID, history);
-    if (!firstPrompt.has(sessionID)) firstPrompt.set(sessionID, sequence);
+  };
+
+  const walkAncestors = async (sessionID: string): Promise<string[]> => {
+    const known = chains.get(sessionID);
+    if (known !== undefined) return known;
+    const chain: string[] = [];
+    const seen = new Set<string>([sessionID]);
+    let current = sessionID;
+    while (true) {
+      const parent = await input.parentSession(current);
+      if (parent === undefined || parent === "") {
+        chains.set(sessionID, chain);
+        return chain;
+      }
+      if (seen.has(parent) || chain.length >= MAX_SESSION_DEPTH) {
+        throw new Error("Session chain is incomplete.");
+      }
+      seen.add(parent);
+      chain.push(parent);
+      current = parent;
+    }
   };
 
   /**
-   * The sessions between `sessionID` and the root, nearest first, as far as
-   * the chain can be read. A cycle, a failed lookup or excessive depth stops
-   * the walk; the root resolver still fails closed on its own.
+   * The sessions between `sessionID` and the root, nearest first, including the
+   * root last. Only a complete chain is returned or cached: a failed, timed
+   * out, cyclic or too-deep walk yields `undefined` and is retried next time.
    */
-  const ancestors = async (sessionID: string): Promise<string[]> => {
-    const chain: string[] = [];
-    const seen = new Set<string>([sessionID]);
-    let current: string | undefined;
-    try {
-      current = await input.parentSession(sessionID);
-      while (
-        current !== undefined &&
-        current !== "" &&
-        chain.length < MAX_SESSION_DEPTH &&
-        !seen.has(current)
-      ) {
-        seen.add(current);
-        chain.push(current);
-        current = await input.parentSession(current);
-      }
-    } catch {
-      // Keep whatever part of the chain was read.
-    }
-    return chain;
-  };
-
-  const findDelegation = async (sessionID: string): Promise<DelegationIntent | undefined> => {
-    const chain = await ancestors(sessionID);
-    // Descendants of one delegation share its authority; the nearest binding wins.
-    for (const ancestor of chain) {
-      const inherited = delegations.get(ancestor);
-      if (inherited !== undefined) {
-        delegations.set(sessionID, inherited);
-        return inherited;
-      }
-    }
-    const root = await input.rootSession(sessionID);
-    if (root === undefined || root === sessionID) return undefined;
-    // The branch began with its highest session that is not the root itself;
-    // bind the root prompt that was current then, never one the person wrote
-    // afterwards.
-    const branch = chain.filter((session) => session !== root);
-    const branchHead = branch.at(-1) ?? sessionID;
-    const first = firstPrompt.get(branchHead) ?? firstPrompt.get(sessionID);
-    if (first === undefined) return undefined;
-    const entry = (prompts.get(root) ?? []).findLast((prompt) => prompt.sequence <= first);
-    if (entry === undefined) return undefined;
-    const delegation = { text: entry.text };
-    delegations.set(sessionID, delegation);
-    return delegation;
-  };
-
-  const delegationFor = async (sessionID: string): Promise<DelegationIntent | undefined> => {
-    const known = delegations.get(sessionID);
+  const ancestors = async (sessionID: string): Promise<string[] | undefined> => {
+    const known = chains.get(sessionID);
     if (known !== undefined) return known;
-    let lookup = pending.get(sessionID);
+    let lookup = pendingChains.get(sessionID);
     if (lookup === undefined) {
-      lookup = findDelegation(sessionID).finally(() => pending.delete(sessionID));
-      pending.set(sessionID, lookup);
+      let tracked: Promise<string[]>;
+      tracked = walkAncestors(sessionID).finally(() => {
+        if (pendingChains.get(sessionID) === tracked) pendingChains.delete(sessionID);
+      });
+      lookup = tracked;
+      pendingChains.set(sessionID, lookup);
     }
-    return lookup;
+    try {
+      return await withTimeout({
+        promise: lookup,
+        ms: HISTORY_TIMEOUT_MS,
+        message: "Session chain lookup timed out.",
+      });
+    } catch {
+      // A lookup that never settles must not be shared forever: the next
+      // review starts a fresh one.
+      if (pendingChains.get(sessionID) === lookup) pendingChains.delete(sessionID);
+      return undefined;
+    }
+  };
+
+  const rootPromptAt = (root: string, at: number): PromptEntry | undefined =>
+    (prompts.get(root) ?? []).findLast((prompt) => prompt.sequence <= at);
+
+  const findDelegation = async (
+    sessionID: string,
+    root: string,
+    start: number,
+  ): Promise<Delegation | undefined> => {
+    const chain = await ancestors(sessionID);
+    if (chain === undefined || chain.at(-1) !== root) return undefined;
+    // Walk from the branch's root-side child down to the reviewed session.
+    const branch = [...chain.toReversed().slice(1), sessionID];
+    let binding: PromptEntry | undefined;
+    for (const [index, session] of branch.entries()) {
+      const history = (prompts.get(session) ?? []).filter((prompt) => prompt.sequence <= start);
+      const latest = history.at(-1);
+      const directChild = index === 0;
+      if (directChild || history.length >= 2) {
+        // A direct child binds at its latest prompt; a nested subagent that was
+        // prompted again rebinds to the root prompt current at that point.
+        binding = latest === undefined ? undefined : rootPromptAt(root, latest.sequence);
+      } else if (binding === undefined && history[0] !== undefined) {
+        // Nested first prompt without an observed ancestor binding: fall back
+        // to the root prompt current when that session was first prompted.
+        binding = rootPromptAt(root, history[0].sequence);
+      }
+    }
+    return binding === undefined ? undefined : { root, prompt: binding };
   };
 
   return {
@@ -221,7 +242,9 @@ export function createIntentTracker<Context>(input: {
       // prompts cancel it (a prompt in the unknown root cannot be matched).
       const intentSession = root ?? sessionID;
       const delegation =
-        root === undefined || root === sessionID ? undefined : await delegationFor(sessionID);
+        root === undefined || root === sessionID
+          ? undefined
+          : await findDelegation(sessionID, root, start);
       return {
         changed: () =>
           (latestPrompt.get(intentSession) ?? 0) > start ||
@@ -233,10 +256,24 @@ export function createIntentTracker<Context>(input: {
               : {};
           }
           if (delegation !== undefined) {
-            return input.conversation(root, {
-              latest: delegation.text,
+            const later = (prompts.get(root) ?? []).filter(
+              (prompt) => prompt.sequence > delegation.prompt.sequence && prompt.sequence <= start,
+            );
+            const conversation = await input.conversation(root, {
+              latest: delegation.prompt.text,
               truncateAtLatest: true,
+              ...(later.some((prompt) => prompt.text === delegation.prompt.text)
+                ? {
+                    latestOccurrencesAfter: later.filter(
+                      (prompt) => prompt.text === delegation.prompt.text,
+                    ).length,
+                  }
+                : {}),
             });
+            return {
+              ...conversation,
+              ...(later.length > 0 ? { laterUserPrompts: later.map((prompt) => prompt.text) } : {}),
+            };
           }
           return input.conversation(root);
         },

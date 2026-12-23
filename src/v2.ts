@@ -148,6 +148,7 @@ export function createV2Plugin(dependencies: PluginDependencies): Plugin.Plugin 
           configuration: configuration.conversation,
           latest: () => request.latest ?? intents.get(sessionID),
           truncateAtLatest: request.truncateAtLatest,
+          latestOccurrencesAfter: request.latestOccurrencesAfter,
           load: async () =>
             conversationFromMessages({
               messages: await context.session.context({ sessionID }),

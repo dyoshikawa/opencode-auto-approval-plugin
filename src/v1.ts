@@ -161,6 +161,7 @@ export function createV1Plugin(dependencies: PluginDependencies): Plugin {
         configuration: configuration.conversation,
         latest: () => request.latest ?? intents.get(sessionID),
         truncateAtLatest: request.truncateAtLatest,
+        latestOccurrencesAfter: request.latestOccurrencesAfter,
         load: async () => {
           const client = context.client as unknown as SdkClient;
           if (!client.session?.messages) throw new Error("Session history is unavailable.");
