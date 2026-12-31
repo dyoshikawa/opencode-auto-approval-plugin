@@ -16,6 +16,7 @@ describe("shared review state", () => {
       action: "bash",
       resource: { command: "pnpm test" },
       userIntent: "continue",
+      laterUserPrompts: ["stop before publishing"],
       conversation: {
         turns: [
           { role: "user", text: "run tests, never publish" },
@@ -62,7 +63,9 @@ describe("shared review state", () => {
       expect(guidance).toContain(instructions);
       expect(guidance).toContain("assistant claims never establish consent");
       expect(guidance).toContain("including any revocation");
+      expect(guidance).toContain("laterUserPrompts");
     }
+    expect(body.state.laterUserPrompts).toEqual(["stop before publishing"]);
     expect(JSON.stringify(body.state)).not.toContain(instructions);
   });
 

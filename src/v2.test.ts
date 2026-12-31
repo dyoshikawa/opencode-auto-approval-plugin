@@ -308,6 +308,43 @@ describe("V2 plugin (opencode 2.x)", () => {
     );
   });
 
+  it("passes a subagent's spawn prompt and a later root revocation without loading history", async () => {
+    const { context, hooks, session } = createContext({
+      options: { conversation: { enabled: false } },
+    });
+    session.get.mockImplementation(async (input?: { sessionID: string }) =>
+      input?.sessionID === "child-session"
+        ? ({ id: "child-session", parentID: "session-1" } as never)
+        : { id: "session-1", model: { providerID: "openai", id: "gpt-5.6" } },
+    );
+    const { plugin, review } = createPlugin({ verdict: "allow" });
+    await plugin.setup(context as never);
+    await hooks["session.prompt"]?.({
+      sessionID: "session-1",
+      prompt: { text: "clean up the release branches" },
+    });
+    await hooks["session.prompt"]?.({
+      sessionID: "child-session",
+      prompt: { text: "job brief" },
+    });
+    await hooks["session.prompt"]?.({
+      sessionID: "session-1",
+      prompt: { text: "stop, don't push or delete anything else" },
+    });
+
+    const event = askEvent({ sessionID: "child-session" });
+    await hooks["permission.evaluate"]?.(event);
+
+    expect(session.context).not.toHaveBeenCalled();
+    expect(review).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionID: "child-session",
+        userIntent: "clean up the release branches",
+        laterUserPrompts: ["stop, don't push or delete anything else"],
+      }),
+    );
+  });
+
   it("drops a subagent's verdict when the person prompts the root session during review", async () => {
     const { context, hooks, session } = createContext();
     session.get.mockImplementation(async (input?: { sessionID: string }) =>

@@ -18,6 +18,8 @@ export type ReviewRequest = {
   action: string;
   resource: unknown;
   userIntent?: string;
+  /** Root prompts written after `userIntent` while a delegated branch continued. */
+  laterUserPrompts?: string[];
   conversation?: ConversationContext;
   model?: ModelReference;
 };

@@ -512,9 +512,10 @@ alone, and the plugin needs an API key of its own.
 Every backend reviews the same state: the request's `source` (`permission-request` or `tool-call`),
 the permission `action` or tool name, the `resource` (the permission request's patterns or
 resources and metadata, or the whole tool input — commands, file paths, file contents, patches),
-the latest user prompt as `userIntent`, and the [bounded conversation](#bounded-conversation-context-opt-in)
-when you enable it. The agent backend also sees whatever its read-only tools read from the
-workspace. That state goes to the reviewer's provider, so treat it as sent there.
+the latest user prompt as `userIntent`, any `laterUserPrompts` written while a delegated branch
+continued, and the [bounded conversation](#bounded-conversation-context-opt-in) when you enable it.
+The agent backend also sees whatever its read-only tools read from the workspace. That state goes to
+the reviewer's provider, so treat it as sent there.
 
 - **Credentials are redacted by default.** Before a review starts, every string in that state is
   copied with credential values replaced by markers such as `[REDACTED]`: the `reviewer.decision` /
@@ -850,9 +851,13 @@ History reads can add up to **1 second** (`HISTORY_TIMEOUT_MS`) before each revi
 tool call in `all-tools` mode. V1 requests at most **32 host messages** (`HISTORY_MESSAGE_LIMIT`);
 V2 reads the host's context view, which may already have been compacted. There is no history cache.
 Earlier user turns widen what the reviewer may treat as authorized — an old instruction can back an
-operation the latest prompt does not mention — which is why the context is opt-in. The timeout
-stops waiting, not necessarily the underlying host read. Failures fall back to the latest captured
-prompt and mark the context incomplete.
+operation the latest prompt does not mention — which is why the context is opt-in. A subagent's
+history is cut at the prompt that started its branch; later root prompts are still delivered as
+`laterUserPrompts` rather than as conversation context. If that anchored prompt is no longer in the
+loaded history (a page boundary or compaction), the loaded turns are omitted and marked incomplete
+instead of appending the old prompt after later revocations. Repeated prompts are anchored by their
+occurrence, not only by matching text. The timeout stops waiting, not necessarily the underlying
+host read. Failures fall back to the latest captured prompt and mark the context incomplete.
 
 `incomplete` records observed compaction, local clipping or a failed history read, not an assumption
 that all history is missing. A full V1 page separately sets `historyLimitReached`: older messages
@@ -864,13 +869,22 @@ prompt injection.
 
 Subagent sessions (started by the `task` tool) are prompted by the parent agent, not by you, so
 their prompts never count as user intent. A review of an operation in a subagent session follows
-the session's `parentID` chain to the root session and uses that session's latest prompt and, when
-enabled, its conversation; a new prompt there also cancels the subagent's pending result. A
-resolved chain is cached; a failed or timed-out lookup is retried on the next review. The lookup
-has its own 1-second timeout, so a review can wait up to 2 seconds with history enabled. If the
-chain cannot be read in time, the operation is reviewed without any user intent (an enabled
-conversation is marked incomplete), and only a new prompt in the subagent session itself cancels
-its pending result.
+the session's `parentID` chain to the root session and uses the root prompt that started the
+subagent's branch: a direct child binds the root prompt current at its latest prompt, and descendants
+inherit the nearest branch session's binding. Root prompts written after that bound prompt are
+passed as `laterUserPrompts`, oldest first, with instructions that a later revocation or narrower
+request overrides the original intent while an unrelated later prompt neither authorizes nor
+invalidates the work. This works with `conversation.enabled: false`, the default. Prompting a
+subagent again (resuming it) rebinds it — and descendants inheriting from it — to the root prompt
+current at that point. Only a prompt in the subagent session itself, or in the root while the review
+runs, cancels its pending result. With history enabled, the review's conversation stops at the bound
+prompt, so later root turns are not read as its context. Only a complete `parentID` chain is cached
+or used for a binding: a failed, timed-out, cyclic or too-deep lookup yields no binding for that
+review and is retried next time, rather than caching a partial chain. Without a record of the prompt
+that started the branch — the plugin loaded after it, for example — the review falls back to the
+root's latest prompt. If the root or chain cannot be read in time, the operation is reviewed without
+any user intent (an enabled conversation is marked incomplete), and only a new prompt in the subagent
+session itself cancels its pending result.
 
 Every backend receives the same operation data, and the retained conversation counts toward each
 backend's size limit: an operation that no longer fits is handled like any other oversized one
